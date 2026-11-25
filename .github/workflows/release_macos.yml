@@ -1,0 +1,48 @@
+name: macOS release
+
+# Push a tag like v0.9.1 (or run by hand with an existing tag) to build the AU + VST3 on Apple Silicon,
+# package Ont-EQ-<version>-macOS.dmg and attach it to a draft GitHub Release for that tag.
+# The draft stays private until someone publishes it on the Releases page.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build, e.g. v0.9.0
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    runs-on: macos-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Configure and Build
+        uses: ./.github/actions/build
+        with:
+          formats: AU;VST3
+          simd: NEON
+          architecture: arm64
+          cmake-extra-args: -DZL_JUCE_COPY_PLUGIN=FALSE
+
+      # shortcut: the package is unsigned (ad-hoc signed bundles); add Developer ID signing and
+      # notarization here once the certificates are stored as repository secrets.
+      - name: Package DMG
+        run: echo "DMG=$(sh packaging/make_macos_dmg.sh "$AU_PATH" "$VST3_PATH" "${TAG#v}" dist)" >> "$GITHUB_ENV"
+
+      - name: Attach to draft release
+        run: |
+          gh release upload "$TAG" "$DMG" --clobber 2>/dev/null ||
+            gh release create "$TAG" "$DMG" --draft --verify-tag --title "Ont-EQ ${TAG#v}" \
+              --notes "macOS (Apple Silicon) installer for Ont-EQ ${TAG#v}. Source: this tag."
