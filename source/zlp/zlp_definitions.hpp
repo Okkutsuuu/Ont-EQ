@@ -1,0 +1,722 @@
+// Copyright (C) 2026 - zsliu98
+// This file is part of ZLEqualizer
+//
+// ZLEqualizer is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License Version 3 as published by the Free Software Foundation.
+//
+// ZLEqualizer is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License along with ZLEqualizer. If not, see <https://www.gnu.org/licenses/>.
+
+#pragma once
+
+namespace zlp {
+    inline constexpr int kVersionHint = 1;
+
+#ifdef ZL_EQ_BAND_NUM
+    inline constexpr size_t kBandNum = ZL_EQ_BAND_NUM;
+#else
+    inline constexpr size_t kBandNum = 24;
+#endif
+
+    enum FilterStatus {
+        kOff, kBypass, kOn
+    };
+
+    enum FilterStereo {
+        kStereo, kLeft, kRight, kMid, kSide
+    };
+
+    enum FilterStructure {
+        kMinimum, kSVF, kParallel, kMatched, kMixed, kZero
+    };
+
+    // Ont-EQ: the unit a host prints after the value ("1000.0 Hz", "6.00 dB")
+    inline juce::String parameterUnit(const juce::String& name) {
+        for (const auto* n : {"Freq", "Side Freq"}) if (name == n) return "Hz";
+        for (const auto* n : {"Gain", "Target Gain", "Output Gain", "Threshold (dB)", "Knee Width"}) if (name == n) return "dB";
+        for (const auto* n : {"Attack", "Release", "Lookahead", "Dynamic RMS Length"}) if (name == n) return "ms";
+        for (const auto* n : {"Gain Scale", "Pass Scale (%)", "Spectral Density", "Dynamic RMS Mix", "Dynamic Smooth"}) if (name == n) return "%";
+        return {};
+    }
+
+    // Ont-EQ: the name a host shows in its automation list: "Band 3 Frequency", not "Freq2".
+    // Only the display name changes; parameter IDs stay as they are, so sessions and presets still load.
+    inline juce::String bandParameterName(const juce::String& name, const std::string& suffix) {
+        static const std::pair<const char*, const char*> kFriendly[] = {
+            {"Freq", "Frequency"}, {"LRMode", "Channel"}, {"Filter Status", "Status"}, {"Filter Type", "Shape"},
+            {"Order", "Slope"}, {"Target Gain", "Dynamic Target"}, {"Dynamic ON", "Dynamic"}, {"Spectral ON", "Spectral"},
+            {"Threshold (dB)", "Threshold"}, {"Band Phase", "Phase"}, {"Pass Scale ON", "Cut Scale"},
+            {"Pass Scale (%)", "Cut Scale Amount"}, {"Side Freq", "Side Frequency"}, {"Side Order", "Side Slope"},
+            {"Side Filter Type", "Side Shape"}};
+        auto nice = name;
+        for (const auto& [from, to] : kFriendly) {
+            if (name == from) nice = to;
+        }
+        const auto number = juce::String(suffix);
+        if (number.isEmpty() || !number.containsOnly("0123456789")) return name + number;
+        return "Band " + juce::String(number.getIntValue() + 1) + " " + nice;
+    }
+
+    template <typename FloatType>
+    inline juce::NormalisableRange<FloatType> getLogMidRange(
+        const FloatType x_min, const FloatType x_max, const FloatType x_mid, const FloatType x_interval) {
+        const FloatType rng1{std::log(x_mid / x_min) * FloatType(2)};
+        const FloatType rng2{std::log(x_max / x_mid) * FloatType(2)};
+        auto result_range = juce::NormalisableRange<FloatType>{
+            x_min, x_max,
+            [=](FloatType, FloatType, const FloatType v) {
+                return v < FloatType(.5) ? std::exp(v * rng1) * x_min : std::exp((v - FloatType(.5)) * rng2) * x_mid;
+            },
+            [=](FloatType, FloatType, const FloatType v) {
+                return v < x_mid ? std::log(v / x_min) / rng1 : FloatType(.5) + std::log(v / x_mid) / rng2;
+            },
+            [=](FloatType, FloatType, const FloatType v) {
+                const FloatType x = x_min + x_interval * std::round((v - x_min) / x_interval);
+                return x <= x_min ? x_min : (x >= x_max ? x_max : x);
+            }
+        };
+        result_range.interval = x_interval;
+        return result_range;
+    }
+
+    template <typename FloatType>
+    inline juce::NormalisableRange<FloatType> getLogMidRangeShift(
+        const FloatType x_min, const FloatType x_max, const FloatType x_mid,
+        const FloatType x_interval, const FloatType shift) {
+        const auto range = getLogMidRange<FloatType>(x_min, x_max, x_mid, x_interval);
+        auto result_range = juce::NormalisableRange<FloatType>{
+            x_min + shift, x_max + shift,
+            [=](FloatType, FloatType, const FloatType v) {
+                return range.convertFrom0to1(v) + shift;
+            },
+            [=](FloatType, FloatType, const FloatType v) {
+                return range.convertTo0to1(v - shift);
+            },
+            [=](FloatType, FloatType, const FloatType v) {
+                return range.snapToLegalValue(v - shift) + shift;
+            }
+        };
+        result_range.interval = x_interval;
+        return result_range;
+    }
+
+    template <typename FloatType>
+    inline juce::NormalisableRange<FloatType> getSymmetricLogMidRangeShift(
+        const FloatType x_min, const FloatType x_max, const FloatType x_mid,
+        const FloatType x_interval, const FloatType shift) {
+        const auto range = getLogMidRangeShift<FloatType>(x_min, x_max, x_mid, x_interval, shift);
+        auto result_range = juce::NormalisableRange<FloatType>{
+            -(x_max + shift), x_max + shift,
+            [=](FloatType, FloatType, const FloatType v) {
+                if (v > FloatType(0.5)) {
+                    return range.convertFrom0to1(v * FloatType(2) - FloatType(1));
+                } else {
+                    return -range.convertFrom0to1(FloatType(1) - v * FloatType(2));
+                }
+            },
+            [=](FloatType, FloatType, const FloatType v) {
+                if (v > FloatType(0)) {
+                    return range.convertTo0to1(v) * FloatType(0.5) + FloatType(0.5);
+                } else {
+                    return FloatType(0.5) - range.convertTo0to1(-v) * FloatType(0.5);
+                }
+            },
+            [=](FloatType, FloatType, const FloatType v) {
+                if (v > FloatType(0)) {
+                    return range.snapToLegalValue(v);
+                } else {
+                    return -range.snapToLegalValue(-v);
+                }
+            }
+        };
+        result_range.interval = x_interval;
+        return result_range;
+    }
+
+    template <typename FloatType>
+    inline juce::NormalisableRange<FloatType> getLinearMidRange(
+        const FloatType x_min, const FloatType x_max, const FloatType x_mid, const FloatType x_interval) {
+        auto result_range = juce::NormalisableRange<FloatType>{
+            x_min, x_max,
+            [=](FloatType, FloatType, const FloatType v) {
+                return v < FloatType(.5)
+                    ? FloatType(2) * v * (x_mid - x_min) + x_min
+                    : FloatType(2) * (v - FloatType(0.5)) * (x_max - x_mid) + x_mid;
+            },
+            [=](FloatType, FloatType, const FloatType v) {
+                return v < x_mid
+                    ? FloatType(.5) * (v - x_min) / (x_mid - x_min)
+                    : FloatType(.5) + FloatType(.5) * (v - x_mid) / (x_max - x_mid);
+            },
+            [=](FloatType, FloatType, const FloatType v) {
+                const FloatType x = x_min + x_interval * std::round((v - x_min) / x_interval);
+                return x <= x_min ? x_min : (x >= x_max ? x_max : x);
+            }
+        };
+        result_range.interval = x_interval;
+        return result_range;
+    }
+
+    // float
+    template <class T>
+    class FloatParameters {
+    public:
+        static std::unique_ptr<juce::AudioParameterFloat> get(const bool automate = true) {
+            auto attributes = juce::AudioParameterFloatAttributes().withAutomatable(automate).withLabel(parameterUnit(T::kName));
+            return std::make_unique<juce::AudioParameterFloat>(juce::ParameterID(T::kID, kVersionHint),
+                                                               T::kName, T::kRange, T::kDefaultV, attributes);
+        }
+
+        static std::unique_ptr<juce::AudioParameterFloat> get(const std::string& suffix) {
+            auto attributes = juce::AudioParameterFloatAttributes().withAutomatable(true).withLabel(parameterUnit(T::kName));
+            return std::make_unique<juce::AudioParameterFloat>(juce::ParameterID(T::kID + suffix, kVersionHint),
+                                                               bandParameterName(T::kName, suffix), T::kRange, T::kDefaultV, attributes);
+        }
+
+        static std::unique_ptr<juce::AudioParameterFloat> get(const std::string& suffix, const bool meta,
+                                                              const bool automate) {
+            auto attributes = juce::AudioParameterFloatAttributes().withAutomatable(automate).withLabel(parameterUnit(T::kName)).
+                                                                    withMeta(meta);
+            return std::make_unique<juce::AudioParameterFloat>(juce::ParameterID(T::kID + suffix, kVersionHint),
+                                                               bandParameterName(T::kName, suffix), T::kRange, T::kDefaultV, attributes);
+        }
+
+        inline static float convertTo01(const float x) {
+            return T::kRange.convertTo0to1(x);
+        }
+    };
+
+    // bool
+    template <class T>
+    class BoolParameters {
+    public:
+        static std::unique_ptr<juce::AudioParameterBool> get(const bool automate = true) {
+            auto attributes = juce::AudioParameterBoolAttributes().withAutomatable(automate).withLabel(parameterUnit(T::kName));
+            return std::make_unique<juce::AudioParameterBool>(juce::ParameterID(T::kID, kVersionHint),
+                                                              T::kName, T::kDefaultV, attributes);
+        }
+
+        static std::unique_ptr<juce::AudioParameterBool> get(const std::string& suffix) {
+            auto attributes = juce::AudioParameterBoolAttributes().withAutomatable(true).withLabel(parameterUnit(T::kName));
+            return std::make_unique<juce::AudioParameterBool>(juce::ParameterID(T::kID + suffix, kVersionHint),
+                                                              bandParameterName(T::kName, suffix), T::kDefaultV, attributes);
+        }
+
+        static std::unique_ptr<juce::AudioParameterBool> get(const std::string& suffix, const bool meta,
+                                                             const bool automate) {
+            auto attributes = juce::AudioParameterBoolAttributes().withAutomatable(automate).withLabel(parameterUnit(T::kName)).
+                                                                   withMeta(meta);
+            return std::make_unique<juce::AudioParameterBool>(juce::ParameterID(T::kID + suffix, kVersionHint),
+                                                              bandParameterName(T::kName, suffix), T::kDefaultV, attributes);
+        }
+
+        inline static float convertTo01(const bool x) {
+            return x ? 1.f : 0.f;
+        }
+    };
+
+    // choice
+    template <class T>
+    class ChoiceParameters {
+    public:
+        static std::unique_ptr<juce::AudioParameterChoice> get(const bool automate = true,
+                                                             const int version_hint = kVersionHint) {
+            auto attributes = juce::AudioParameterChoiceAttributes().withAutomatable(automate).withLabel(parameterUnit(T::kName));
+            return std::make_unique<juce::AudioParameterChoice>(juce::ParameterID(T::kID, version_hint),
+                                                                T::kName, T::kChoices, T::kDefaultI, attributes);
+        }
+
+        static std::unique_ptr<juce::AudioParameterChoice> get(const std::string& suffix) {
+            auto attributes = juce::AudioParameterChoiceAttributes().withAutomatable(true).withLabel(parameterUnit(T::kName));
+            return std::make_unique<juce::AudioParameterChoice>(juce::ParameterID(T::kID + suffix, kVersionHint),
+                                                                bandParameterName(T::kName, suffix), T::kChoices, T::kDefaultI,
+                                                                attributes);
+        }
+
+        static std::unique_ptr<juce::AudioParameterChoice> get(const std::string& suffix, const bool meta,
+                                                               const bool automate) {
+            auto attributes = juce::AudioParameterChoiceAttributes().withAutomatable(automate).withLabel(parameterUnit(T::kName)).
+                                                                     withMeta(meta);
+            return std::make_unique<juce::AudioParameterChoice>(juce::ParameterID(T::kID + suffix, kVersionHint),
+                                                                bandParameterName(T::kName, suffix), T::kChoices, T::kDefaultI,
+                                                                attributes);
+        }
+
+        inline static float convertTo01(const int x) {
+            return static_cast<float>(x) / static_cast<float>(T::kChoices.size() - 1);
+        }
+    };
+
+    class PFilterStructure : public ChoiceParameters<PFilterStructure> {
+    public:
+        static constexpr auto kID = "total_filter_structure";
+        static constexpr auto kName = "Filter Structure";
+        inline static const auto kChoices = juce::StringArray{
+            "Zero Latency", "Zero Latency (SVF)", "Zero Latency (Parallel)",
+            "Natural Phase", "Natural Phase (Mixed)", "Linear Phase"
+        };
+        static constexpr int kDefaultI = 0;
+    };
+
+    class PExtSide : public BoolParameters<PExtSide> {
+    public:
+        static constexpr auto kID = "total_external_side";
+        static constexpr auto kName = "External Side";
+        static constexpr auto kDefaultV = false;
+    };
+
+    class PBypass : public ChoiceParameters<PBypass> {
+    public:
+        static constexpr auto kID = "total_bypass";
+        static constexpr auto kName = "Bypass";
+        inline static const auto kChoices = juce::StringArray{
+            "On", "Bypass"
+        };
+        static constexpr int kDefaultI = 0;
+    };
+
+    class POutputGain : public FloatParameters<POutputGain> {
+    public:
+        static constexpr auto kID = "total_output_gain";
+        static constexpr auto kName = "Output Gain";
+        inline static const auto kRange = juce::NormalisableRange<float>(-30.f, 30.f, .01f);
+        static constexpr auto kDefaultV = 0.f;
+    };
+
+    class PGainScale : public FloatParameters<PGainScale> {
+    public:
+        static constexpr auto kID = "total_gain_scale";
+        static constexpr auto kName = "Gain Scale";
+        inline static const auto kRange = juce::NormalisableRange<float>(-100.f, 200.f, .1f);
+        static constexpr auto kDefaultV = 100.f;
+    };
+
+    class PAutoGain : public ChoiceParameters<PAutoGain> {
+    public:
+        static constexpr auto kID = "total_auto_gain";
+        static constexpr auto kName = "Auto Gain";
+        inline static const auto kChoices = juce::StringArray{
+            "Off", "On"
+        };
+        static constexpr int kDefaultI = 0;
+    };
+
+    class PStaticGain : public ChoiceParameters<PStaticGain> {
+    public:
+        static constexpr auto kID = "total_static_gain";
+        static constexpr auto kName = "Static Gain";
+        inline static const auto kChoices = juce::StringArray{
+            "Off", "On"
+        };
+        static constexpr int kDefaultI = 0;
+    };
+
+    class PPhaseFlip : public ChoiceParameters<PPhaseFlip> {
+    public:
+        static constexpr auto kID = "total_phase_flip";
+        static constexpr auto kName = "Phase Flip";
+        inline static const auto kChoices = juce::StringArray{
+            "Off", "On"
+        };
+        static constexpr int kDefaultI = 0;
+    };
+
+    class POutputStereo : public ChoiceParameters<POutputStereo> {
+    public:
+        static constexpr auto kID = "total_output_stereo";
+        static constexpr auto kName = "Output Stereo";
+        inline static const auto kChoices = juce::StringArray{"Stereo", "Left", "Right", "Mid", "Side"};
+        static constexpr int kDefaultI = FilterStereo::kStereo;
+    };
+
+    // Ont-EQ: Character saturation, output pan and gain-Q interaction
+    class PCharacter : public ChoiceParameters<PCharacter> {
+    public:
+        static constexpr auto kID = "total_character";
+        static constexpr auto kName = "Character";
+        inline static const auto kChoices = juce::StringArray{"Clean", "Subtle", "Warm"};
+        static constexpr int kDefaultI = 0;
+    };
+
+    class POutputPan : public FloatParameters<POutputPan> {
+    public:
+        static constexpr auto kID = "total_output_pan";
+        static constexpr auto kName = "Output Pan";
+        inline static const auto kRange = juce::NormalisableRange<float>(-100.f, 100.f, .1f);
+        static constexpr auto kDefaultV = 0.f;
+    };
+
+    class POutputPanMode : public ChoiceParameters<POutputPanMode> {
+    public:
+        static constexpr auto kID = "total_output_pan_mode";
+        static constexpr auto kName = "Output Pan Mode";
+        inline static const auto kChoices = juce::StringArray{"Left/Right", "Mid/Side"};
+        static constexpr int kDefaultI = 0;
+    };
+
+    class PGainQInteraction : public ChoiceParameters<PGainQInteraction> {
+    public:
+        static constexpr auto kID = "total_gain_q_interaction";
+        static constexpr auto kName = "Gain-Q Interaction";
+        inline static const auto kChoices = juce::StringArray{"Off", "On"};
+        static constexpr int kDefaultI = 0;
+    };
+
+    class PLookahead : public FloatParameters<PLookahead> {
+    public:
+        static constexpr auto kID = "total_lookahead";
+        static constexpr auto kName = "Lookahead";
+        inline static const auto kRange = getLogMidRangeShift(2.f, 22.f, 7.f, 0.01f, -2.f);
+        static constexpr auto kDefaultV = 0.f;
+    };
+
+    // band parameters
+    class PFilterStatus : public ChoiceParameters<PFilterStatus> {
+    public:
+        static constexpr auto kID = "filter_status";
+        static constexpr auto kName = "Filter Status";
+        inline static const auto kChoices = juce::StringArray{
+            "Off", "Bypass", "On"
+        };
+        static constexpr int kDefaultI = 0;
+    };
+
+    class PFilterType : public ChoiceParameters<PFilterType> {
+    public:
+        static constexpr auto kID = "filter_type";
+        static constexpr auto kName = "Filter Type";
+        inline static const auto kChoices = juce::StringArray{
+            "Bell", "Low Shelf", "High Cut",
+            "High Shelf", "Low Cut", "Notch",
+            "Band Pass", "Tilt Shelf", "Flat Tilt",
+            "All Pass", "Flat Gain"
+        };
+        static constexpr int kDefaultI = 0;
+    };
+
+    class POrder : public ChoiceParameters<POrder> {
+    public:
+        static constexpr auto kID = "order";
+        static constexpr auto kName = "Order";
+        inline static const auto kChoices = juce::StringArray{
+            "6 dB/oct", "12 dB/oct", "24 dB/oct", "36 dB/oct", "48 dB/oct", "72 dB/oct", "96 dB/oct"
+        };
+        static constexpr int kDefaultI = 1;
+        static constexpr std::array<size_t, 7> kOrderArray{1, 2, 4, 6, 8, 12, 16};
+
+        static size_t convertToIdx(const size_t order) {
+            switch (order) {
+            case 1:
+                return 0;
+            case 2:
+                return 1;
+            case 4:
+                return 2;
+            case 6:
+                return 3;
+            case 8:
+                return 4;
+            case 12:
+                return 5;
+            case 16:
+                return 6;
+            default:
+                return 0;
+            }
+        }
+    };
+
+    class PLRMode : public ChoiceParameters<PLRMode> {
+    public:
+        static constexpr auto kID = "lr_mode";
+        static constexpr auto kName = "LRMode";
+        inline static const auto kChoices = juce::StringArray{"Stereo", "Left", "Right", "Mid", "Side"};
+        static constexpr int kDefaultI = 0;
+    };
+
+    class PFreq : public FloatParameters<PFreq> {
+    public:
+        static constexpr auto kID = "freq";
+        static constexpr auto kName = "Freq";
+        inline static const auto kRange = getLogMidRange(10.f, 30000.f, 1000.f, 0.1f);
+        static constexpr auto kDefaultV = 1000.f;
+    };
+
+    class PGain : public FloatParameters<PGain> {
+    public:
+        static constexpr auto kID = "gain";
+        static constexpr auto kName = "Gain";
+        inline static const auto kRange = juce::NormalisableRange<float>(-30, 30, .01f);
+        static constexpr auto kDefaultV = 0.f;
+    };
+
+    class PTargetGain : public FloatParameters<PTargetGain> {
+    public:
+        static constexpr auto kID = "target_gain";
+        static constexpr auto kName = "Target Gain";
+        inline static const auto kRange = juce::NormalisableRange<float>(-30, 30, .01f);
+        static constexpr auto kDefaultV = 0.f;
+    };
+
+    class PQ : public FloatParameters<PQ> {
+    public:
+        static constexpr auto kID = "q";
+        static constexpr auto kName = "Q";
+        // Ont-EQ: 0.025..40 with Q = 1 at the centre (log-symmetric)
+        inline static const auto kRange = getLogMidRange(0.025f, 40.f, 1.f, 0.001f);
+        static constexpr auto kDefaultV = 1.f;
+    };
+
+    class PPassScaleON : public BoolParameters<PPassScaleON> {
+    public:
+        static constexpr auto kID = "pass_scale_on";
+        static constexpr auto kName = "Pass Scale ON";
+        static constexpr auto kDefaultV = false;
+    };
+
+    class PPassScaleV : public FloatParameters<PPassScaleV> {
+    public:
+        static constexpr auto kID = "pass_scale_v";
+        static constexpr auto kName = "Pass Scale (%)";
+        inline static const auto kRange = juce::NormalisableRange<float>(0.f, 100.f, .1f);
+        static constexpr auto kDefaultV = 100.f;
+    };
+
+    class PDynamicON : public BoolParameters<PDynamicON> {
+    public:
+        static constexpr auto kID = "dynamic_on";
+        static constexpr auto kName = "Dynamic ON";
+        static constexpr auto kDefaultV = false;
+    };
+
+    class PDynamicLearn : public BoolParameters<PDynamicLearn> {
+    public:
+        static constexpr auto kID = "dynamic_learn";
+        static constexpr auto kName = "Dynamic Learn";
+        static constexpr auto kDefaultV = false;
+    };
+
+    class PDynamicBypass : public BoolParameters<PDynamicBypass> {
+    public:
+        static constexpr auto kID = "dynamic_bypass";
+        static constexpr auto kName = "Dynamic Bypass";
+        static constexpr auto kDefaultV = false;
+    };
+
+    class PDynamicRelative : public BoolParameters<PDynamicRelative> {
+    public:
+        static constexpr auto kID = "dynamic_relative";
+        static constexpr auto kName = "Dynamic Relative";
+        static constexpr auto kDefaultV = false;
+    };
+
+    // Ont-EQ: spectral dynamics per band (see zlp/spectral_stage.hpp). Not automatable: switching it adds or
+    // removes the stage's latency.
+    // The shapes the spectral stage has a weight for (Bell, Low Shelf, High Shelf, Tilt Shelf). On any other shape
+    // SPECTRAL does nothing: the band keeps its normal dynamics and no latency is added.
+    inline bool spectralShape(const int filter_type) { return filter_type == 0 || filter_type == 1 || filter_type == 3 || filter_type == 7; }
+
+    class PSpectralON : public BoolParameters<PSpectralON> {
+    public:
+        static constexpr auto kID = "spectral_on";
+        static constexpr auto kName = "Spectral ON";
+        static constexpr auto kDefaultV = false;
+    };
+
+    // Ont-EQ: per-band phase. Follow: the band does what the filter structure does. Minimum: the band skips
+    // the phase correction of the Natural/Linear Phase structures, so it keeps a minimum-phase response (no
+    // pre-ringing) while the others stay linear. Linear: the band is linear phase although the structure is
+    // Zero Latency; the engine then brings the linear-phase correction in for these bands only (and its latency).
+    // Linear has no effect in the SVF and Parallel structures; in the Natural Phase ones it is the same as Follow.
+    // Dynamic bands are always minimum phase. Not automatable: switching can change the latency.
+    enum BandPhase { kPhaseFollow, kPhaseMinimum, kPhaseLinear };
+
+    class PBandPhase : public ChoiceParameters<PBandPhase> {
+    public:
+        static constexpr auto kID = "band_phase";
+        static constexpr auto kName = "Band Phase";
+        inline static const auto kChoices = juce::StringArray{"Follow", "Minimum", "Linear"}; // 0 and 1 mean what they meant with two choices
+        static constexpr int kDefaultI = 0;
+    };
+
+    class PSpectralDensity : public FloatParameters<PSpectralDensity> {
+    public:
+        static constexpr auto kID = "spectral_density";
+        static constexpr auto kName = "Spectral Density";
+        inline static const auto kRange = juce::NormalisableRange<float>(0.f, 100.f, .1f);
+        static constexpr auto kDefaultV = 50.f;
+    };
+
+    class PSideSwap : public BoolParameters<PSideSwap> {
+    public:
+        static constexpr auto kID = "side_swap";
+        static constexpr auto kName = "Side Swap";
+        static constexpr auto kDefaultV = false;
+    };
+
+    class PSideLink : public BoolParameters<PSideLink> {
+    public:
+        static constexpr auto kID = "side_link";
+        static constexpr auto kName = "Side Link";
+        static constexpr auto kDefaultV = false;
+    };
+
+    class PThreshold : public FloatParameters<PThreshold> {
+    public:
+        static constexpr auto kID = "threshold";
+        static constexpr auto kName = "Threshold (dB)";
+        inline static const auto kRange = juce::NormalisableRange<float>(-90.f, 0.f, 0.1f); // Ont-EQ: -90 dB floor
+        static constexpr auto kDefaultV = -40.f;
+    };
+
+    class PKneeW : public FloatParameters<PKneeW> {
+    public:
+        static constexpr auto kID = "knee_width";
+        static constexpr auto kName = "Knee Width";
+        inline static const auto kRange = getLogMidRangeShift(1.f, 33.f, 9.f, 0.01f, -1.f);
+        static constexpr auto kDefaultV = 8.f;
+    };
+
+    class PAttack : public FloatParameters<PAttack> {
+    public:
+        static constexpr auto kID = "attack";
+        static constexpr auto kName = "Attack";
+        inline static const auto kRange = getLogMidRangeShift(20.f, 1020.f, 120.f, 0.01f, -20.f);
+        static constexpr auto kDefaultV = 100.f;
+    };
+
+    class PRelease : public FloatParameters<PRelease> {
+    public:
+        static constexpr auto kID = "release";
+        static constexpr auto kName = "Release";
+        inline static const auto kRange = getLogMidRangeShift(100.f, 5100.f, 600.f, 0.01f, -100.f);
+        static constexpr auto kDefaultV = 500.f;
+    };
+
+    class PDynamicRMSLength : public FloatParameters<PDynamicRMSLength> {
+    public:
+        auto static constexpr kID = "dynamic_rms_length";
+        auto static constexpr kName = "Dynamic RMS Length";
+        inline auto static const kRange = getLogMidRangeShift(4.f, 44.f, 14.f, 0.1f, -4.f);
+        auto static constexpr kDefaultV = 0.f;
+    };
+
+    class PDynamicRMSMix : public FloatParameters<PDynamicRMSMix> {
+    public:
+        auto static constexpr kID = "dynamic_rms_mix";
+        auto static constexpr kName = "Dynamic RMS Mix";
+        inline auto static const kRange = juce::NormalisableRange<float>(0.f, 100.f, .1f);
+        auto static constexpr kDefaultV = 50.f;
+    };
+
+    class PDynamicSmooth : public FloatParameters<PDynamicSmooth> {
+    public:
+        auto static constexpr kID = "dynamic_smooth";
+        auto static constexpr kName = "Dynamic Smooth";
+        inline auto static const kRange = juce::NormalisableRange<float>(0.f, 100.f, .1f);
+        auto static constexpr kDefaultV = 100.f;
+    };
+
+    class PSideFilterType : public ChoiceParameters<PSideFilterType> {
+    public:
+        static constexpr auto kID = "side_filter_type";
+        static constexpr auto kName = "Side Filter Type";
+        inline static const auto kChoices = juce::StringArray{
+            "BP", "LP", "HP", "AL"
+        };
+        static constexpr int kAllI = 3;
+        static constexpr int kDefaultI = 0;
+    };
+
+    class PSideOrder : public ChoiceParameters<PSideOrder> {
+    public:
+        static constexpr auto kID = "side_order";
+        static constexpr auto kName = "Side Order";
+        inline static const auto kChoices = juce::StringArray{
+            "6 dB/oct", "12 dB/oct", "24 dB/oct", "36 dB/oct", "48 dB/oct", "72 dB/oct", "96 dB/oct"
+        };
+        static constexpr int kDefaultI = 1;
+        static constexpr std::array<size_t, 7> kOrderArray{1, 2, 4, 6, 8, 12, 16};
+    };
+
+    class PSideFreq : public FloatParameters<PSideFreq> {
+    public:
+        static constexpr auto kID = "side_freq";
+        static constexpr auto kName = "Side Freq";
+        inline static const auto kRange = getLogMidRange(10.f, 20000.f, 1000.f, 0.1f);
+        static constexpr auto kDefaultV = 1000.f;
+    };
+
+    class PSideQ : public FloatParameters<PSideQ> {
+    public:
+        static constexpr auto kID = "side_q";
+        static constexpr auto kName = "Side Q";
+        inline static const auto kRange = getLogMidRange(0.025f, 25.f, 0.707f, 0.001f);
+        static constexpr auto kDefaultV = 0.707f;
+    };
+
+    inline juce::AudioProcessorValueTreeState::ParameterLayout getParameterLayout() {
+        juce::AudioProcessorValueTreeState::ParameterLayout layout;
+        layout.add(PFilterStructure::get(), PExtSide::get(), PBypass::get(),
+                   POutputGain::get(), PGainScale::get(),
+                   PAutoGain::get(), PStaticGain::get(), PPhaseFlip::get(),
+                   PLookahead::get(), POutputStereo::get(),
+                   PCharacter::get(), POutputPan::get(), POutputPanMode::get(), PGainQInteraction::get());
+        for (size_t i = 0; i < kBandNum; ++i) {
+            const auto suffix = std::to_string(i);
+            layout.add(PFilterStatus::get(suffix),
+                       PFilterType::get(suffix, true, true),
+                       POrder::get(suffix), PLRMode::get(suffix),
+                       PFreq::get(suffix, true, true),
+                       PGain::get(suffix), PTargetGain::get(suffix),
+                       PQ::get(suffix, true, true),
+                       PDynamicON::get(suffix), PDynamicLearn::get(suffix),
+                       PDynamicBypass::get(suffix), PDynamicRelative::get(suffix),
+                       PSideSwap::get(suffix),
+                       PSideLink::get(suffix, true, true),
+                       PThreshold::get(suffix), PKneeW::get(suffix), PAttack::get(suffix), PRelease::get(suffix),
+                       PDynamicRMSLength::get(suffix), PDynamicRMSMix::get(suffix), PDynamicSmooth::get(suffix),
+                       PSideFilterType::get(suffix), PSideOrder::get(suffix),
+                       PSideFreq::get(suffix), PSideQ::get(suffix));
+        }
+        for (size_t i = 0; i < kBandNum; ++i) {
+            const auto suffix = std::to_string(i);
+            layout.add(PPassScaleON::get(suffix), PPassScaleV::get(suffix),
+                       PSpectralON::get(suffix, false, false), PSpectralDensity::get(suffix), PBandPhase::get(suffix, false, false));
+        }
+        return layout;
+    }
+
+    // Ont-EQ: the Q the filters actually use. Cut filters are scaled so Q = 1 is the flat
+    // (Butterworth) default; with Gain-Q interaction a Bell narrows as its gain grows.
+    inline constexpr double kCutQScale = 0.70710678118654752;
+    inline double effectiveQ(const int filter_type, const double q, const double gain, const bool gain_q) {
+        if (filter_type == 2 || filter_type == 4) return q * kCutQScale; // High Cut / Low Cut
+        if (gain_q && filter_type == 0) return q * std::exp2(std::abs(gain) / 18.0);
+        return q;
+    }
+
+    // Ont-EQ: the Q parameter that makes a filter run at `effective_q` (the inverse of effectiveQ), for a filter
+    // worked out elsewhere (EQ match) and put on a band
+    inline double parameterQ(const int filter_type, const double effective_q, const double gain, const bool gain_q) {
+        if (filter_type == 2 || filter_type == 4) return effective_q / kCutQScale;
+        if (gain_q && filter_type == 0) return effective_q / std::exp2(std::abs(gain) / 18.0);
+        return effective_q;
+    }
+
+    // Ont-EQ: the slope choice (POrder index) of a filter order, the nearest one there is
+    inline int orderIndex(const size_t order) {
+        int best = 0;
+        for (int i = 1; i < static_cast<int>(POrder::kOrderArray.size()); ++i) {
+            const auto d = [order](const size_t o) { return o > order ? o - order : order - o; };
+            if (d(POrder::kOrderArray[static_cast<size_t>(i)]) < d(POrder::kOrderArray[static_cast<size_t>(best)])) best = i;
+        }
+        return best;
+    }
+
+    inline void updateParaNotifyHost(juce::RangedAudioParameter* para, const float value) {
+        para->beginChangeGesture();
+        para->setValueNotifyingHost(value);
+        para->endChangeGesture();
+    }
+}
